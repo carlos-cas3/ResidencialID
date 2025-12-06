@@ -14,7 +14,11 @@ face_mesh = mp_face_mesh.FaceMesh(static_image_mode=False, max_num_faces=1)
 
 # --- Cargar el modelo 1 sola vez ---
 face_recognizer = cv2.face.LBPHFaceRecognizer_create()
-face_recognizer.read('face_model.xml')
+model_path = "face_model.xml"
+if os.path.exists(model_path):
+    face_recognizer.read(model_path)
+else:
+    print("⚠️ face_model.xml no existe, se cargará cuando haya entrenamiento.")
 
 # --- Cargar labels una vez ---
 def load_labels(filename='labels.txt'):
