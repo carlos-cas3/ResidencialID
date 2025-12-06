@@ -4,8 +4,7 @@ import numpy as np
 import json
 
 FACE_SIZE = 200
-DEFAULT_BASE_DIR = "dataset"   # <-- valor por defecto
-MAPPING_FILE = "mapping.json"
+DEFAULT_BASE_DIR = "dataset"  # <-- valor por defecto
 LABELS_OUT = "labels.txt"
 MODEL_OUT = "face_model.xml"
 
@@ -15,7 +14,7 @@ def augment_image(image):
     rows, cols = image.shape[:2]
 
     # Rotación leve
-    M = cv2.getRotationMatrix2D((cols/2, rows/2), 8, 1)
+    M = cv2.getRotationMatrix2D((cols / 2, rows / 2), 8, 1)
     rotated = cv2.warpAffine(image, M, (cols, rows))
     augmented_images.append(rotated)
 
@@ -25,7 +24,7 @@ def augment_image(image):
 
     # Recorte leve
     if rows > 40 and cols > 40:
-        cropped = image[6:rows-6, 6:cols-6]
+        cropped = image[6: rows - 6, 6: cols - 6]
         cropped = cv2.resize(cropped, (cols, rows))
         augmented_images.append(cropped)
 
@@ -40,28 +39,14 @@ def normalize_image(image):
     return cv2.equalizeHist(image)
 
 
-def load_mapping():
-    """Carga el mapping carpeta -> ID real de Supabase."""
-    if os.path.exists(MAPPING_FILE):
-        with open(MAPPING_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
-
-
-def save_mapping(mapping):
-    with open(MAPPING_FILE, "w", encoding="utf-8") as f:
-        json.dump(mapping, f, indent=2, ensure_ascii=False)
-
-
 def load_images(base_dir):
     faces = []
     labels = []
 
-    # lee carpetas del dataset
-    folder_list = sorted([
-        d for d in os.listdir(base_dir)
-        if os.path.isdir(os.path.join(base_dir, d))
-    ])
+    # Lee carpetas del dataset
+    folder_list = sorted(
+        [d for d in os.listdir(base_dir) if os.path.isdir(os.path.join(base_dir, d))]
+    )
 
     for model_label, folder_name in enumerate(folder_list):
         folder_path = os.path.join(base_dir, folder_name)
@@ -92,14 +77,13 @@ def load_images(base_dir):
 def train_model(dataset_path=DEFAULT_BASE_DIR):
     """
     Entrena el modelo LBPH usando el dataset ubicado en `dataset_path`.
-    Compatible con microservicio FastAPI.
+    Usa SOLO el nombre de las carpetas para generar labels.txt.
     """
     print(f"[TRAIN] Usando dataset en: {dataset_path}")
 
     if not os.path.exists(dataset_path):
         raise RuntimeError(f"No existe la carpeta dataset en: {dataset_path}")
 
-    mapping = load_mapping()
     faces, labels, folder_list = load_images(dataset_path)
 
     if len(faces) == 0:
@@ -108,7 +92,6 @@ def train_model(dataset_path=DEFAULT_BASE_DIR):
             "Asegúrate de generar datasets antes de entrenar."
         )
 
-    # convertir a numpy
     labels_np = np.array(labels)
 
     # crear, entrenar y guardar modelo LBPH
@@ -116,22 +99,17 @@ def train_model(dataset_path=DEFAULT_BASE_DIR):
     face_recognizer.train(faces, labels_np)
     face_recognizer.write(MODEL_OUT)
 
-    # escribir labels
+    # escribir labels basados SOLO en los nombres de carpeta
     with open(LABELS_OUT, "w", encoding="utf-8") as f:
         for model_label, folder_name in enumerate(folder_list):
-            if folder_name in mapping:
-                id_real = mapping[folder_name]
-                f.write(f"{model_label}:{id_real}\n")
-            else:
-                print(f"⚠️ '{folder_name}' no tiene ID en mapping.json")
-                f.write(f"{model_label}:DESCONOCIDO_{folder_name}\n")
+            f.write(f"{model_label}:{folder_name}\n")
 
     print("✅ Modelo entrenado correctamente.")
     print(f"   Modelo   → {MODEL_OUT}")
     print(f"   Labels   → {LABELS_OUT}")
-    print(f"   Mapping  → {MAPPING_FILE}")
+    print(f"   Usando nombres de carpeta → SIN mapping.json ✔")
 
-    return MODEL_OUT   # <-- DEVUELVE LA RUTA PARA FASTAPI
+    return MODEL_OUT
 
 
 # --------------------------------------------------------------------

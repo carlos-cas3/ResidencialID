@@ -1,223 +1,263 @@
-# microservicio/main.py
 import cv2
-import numpy as np
-import time
-import mediapipe as mp
-import json
 import os
+import numpy as np
+import json
 
-from database import registrar_acceso, registrar_desconocido
+FACE_SIZE = 200
+DEFAULT_BASE_DIR = "dataset"
+MAPPING_FILE = "mapping.json"
+LABELS_OUT = "labels.txt"
+MODEL_OUT = "face_model.xml"
+
+# ===========================
+#   VARIABLES GLOBALES
+# ===========================
+_loaded_model = None
+_loaded_mapping = None
+_face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
 
-# ======================================================
-#               MEDIAPIPE – FACE MESH
-# ======================================================
-mp_face_mesh = mp.solutions.face_mesh
-face_mesh = mp_face_mesh.FaceMesh(static_image_mode=False, max_num_faces=1)
+# ===========================
+#   AUXILIARES
+# ===========================
+def augment_image(image):
+    return [
+        image,
+        cv2.flip(image, 1),
+        cv2.GaussianBlur(image, (5, 5), 0)
+    ]
 
-
-# ======================================================
-#        FUNCIONES AUXILIARES PARA EL MODELO LBPH
-# ======================================================
 
 def model_is_trained(model):
-    """Verifica si el modelo LBPH está entrenado."""
+    """Test predict() porque getLabels() está bug en OpenCV 4.11."""
     try:
-        labels = model.getLabels()  # Si está vacío, lanza excepción
-        return len(labels) > 0
+        dummy = np.zeros((FACE_SIZE, FACE_SIZE), dtype=np.uint8)
+        model.predict(dummy)
+        return True
     except:
         return False
 
 
-# ======================================================
-#           CARGAR MODELO SOLO UNA VEZ
-# ======================================================
-
-face_recognizer = cv2.face.LBPHFaceRecognizer_create()
-model_path = "face_model.xml"
-
-if os.path.exists(model_path):
-    try:
-        face_recognizer.read(model_path)
-        print("✅ Modelo LBPH cargado desde face_model.xml")
-    except Exception as e:
-        print("❌ Error al cargar el modelo:", e)
-else:
-    print("⚠️ face_model.xml no existe. El sistema NO podrá reconocer hasta entrenar.")
-
-
-# ======================================================
-#                CARGA DE LABELS Y MAPPING
-# ======================================================
-
-def load_labels(filename='labels.txt'):
-    if not os.path.exists(filename):
-        print(f"⚠️ {filename} no existe. No se podrán mapear labels.")
+# ===========================
+#   LECTURA DE LABELS.TXT
+# ===========================
+def load_labels_txt():
+    """
+    Lee labels.txt con formato:
+       0:carlos
+       1:ana
+    Y devuelve un diccionario { "0": "carlos", "1": "ana" }
+    """
+    if not os.path.exists(LABELS_OUT):
         return {}
 
-    labels = {}
-    with open(filename, 'r') as f:
-        for line in f.readlines():
-            if ':' not in line:
-                continue
-            label, name = line.strip().split(':')
-            labels[int(label)] = name
-    return labels
+    mapping = {}
+    with open(LABELS_OUT, "r", encoding="utf-8") as f:
+        for line in f:
+            if ":" in line:
+                idx, name = line.strip().split(":", 1)
+                mapping[str(idx)] = name
+
+    return mapping
 
 
-def load_mapping(filename='mapping.json'):
-    if not os.path.exists(filename):
-        print(f"[WARNING] {filename} no existe. Usando labels directos.")
-        return {}
+# ===========================
+#   CARGAR MODELO
+# ===========================
+def load_model():
+    model = cv2.face.LBPHFaceRecognizer_create()
 
-    try:
-        with open(filename, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception as e:
-        print(f"[ERROR] No se pudo cargar {filename}: {e}")
-        return {}
-
-
-labels = load_labels()
-mapping = load_mapping()
-
-
-# ======================================================
-#               DETECTOR DE CARAS HAAR
-# ======================================================
-
-face_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-)
-
-
-# ======================================================
-#                VARIABLES DEL SISTEMA
-# ======================================================
-
-last_marked = {}
-unknown_frames = 0
-last_unknown_time = 0
-
-FACE_SIZE = 200
-UNKNOWN_FRAMES_REQUIRED = 15
-UNKNOWN_DELAY = 20  # segundos
-
-
-# ======================================================
-#                  FUNCIONES PRINCIPALES
-# ======================================================
-
-def get_face_direction(frame, face_landmarks):
-    h, w, _ = frame.shape
-    left_cheek = face_landmarks.landmark[234]
-    right_cheek = face_landmarks.landmark[454]
-    return "Entrando" if left_cheek.x * w < right_cheek.x * w else "Saliendo"
-
-
-def get_real_id(label_name):
-    """Convierte un label en ID real usando mapping.json"""
-    try:
-        return int(label_name)
-    except:
-        pass
-
-    if label_name in mapping:
+    if os.path.exists(MODEL_OUT):
         try:
-            return int(mapping[label_name])
-        except:
-            print(f"[WARNING] Mapping inválido para {label_name}")
-            return None
+            model.read(MODEL_OUT)
+            print("✅ Modelo cargado:", MODEL_OUT)
 
-    print(f"[WARNING] No se encontró ID real para label: {label_name}")
-    return None
+            if model_is_trained(model):
+                print("✅ El modelo SÍ está entrenado")
+            else:
+                print("❌ El modelo NO está entrenado")
+
+        except Exception as e:
+            print("❌ Error al cargar modelo:", e)
+    else:
+        print("⚠ No existe modelo entrenado aún.")
+
+    return model
 
 
-# ======================================================
-#                 PROCESAMIENTO DEL FRAME
-# ======================================================
+# ===========================
+#   ENTRENAMIENTO
+# ===========================
+def train_model():
 
-def process_frame_with_logger(frame, log_event=None):
-    global unknown_frames, last_unknown_time
+    faces = []
+    labels = []
+    folder_names = sorted(os.listdir(DEFAULT_BASE_DIR))
 
-    if log_event is None:
-        log_event = lambda msg, level="info": print(f"[{level.upper()}] {msg}")
+    folder_ids = {}
+    current_id = 0
 
-    # Si el modelo NO está entrenado → no ejecutar predict
-    if not model_is_trained(face_recognizer):
-        cv2.putText(frame, "Modelo no entrenado", (30, 50),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+    # recorrer carpetas
+    for folder_name in folder_names:
+        folder_path = os.path.join(DEFAULT_BASE_DIR, folder_name)
+        if not os.path.isdir(folder_path):
+            continue
+
+        folder_ids[current_id] = folder_name  # <-- lo que se guardará
+
+        for img_name in os.listdir(folder_path):
+            img_path = os.path.join(folder_path, img_name)
+
+            img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                continue
+
+            img = cv2.resize(img, (FACE_SIZE, FACE_SIZE))
+
+            for aug in augment_image(img):
+                faces.append(aug)
+                labels.append(current_id)
+
+        current_id += 1
+
+    # entrenar
+    model = cv2.face.LBPHFaceRecognizer_create()
+    model.train(faces, np.array(labels))
+    model.write(MODEL_OUT)
+
+    print("✅ Modelo entrenado:", MODEL_OUT)
+
+    # guardar labels.txt
+    with open(LABELS_OUT, "w", encoding="utf-8") as f:
+        for idx in folder_ids:
+            f.write(f"{idx}:{folder_ids[idx]}\n")
+
+    print("📌 Labels guardados en labels.txt")
+
+    return model
+
+
+# ===========================
+#   PREDICCIÓN
+# ===========================
+def predict_face(model, face_img):
+
+    if not model_is_trained(model):
+        print("❌ Modelo no entrenado.")
+        return None, None
+
+    face_gray = cv2.cvtColor(face_img, cv2.COLOR_BGR2GRAY)
+    face_gray = cv2.resize(face_gray, (FACE_SIZE, FACE_SIZE))
+
+    return model.predict(face_gray)
+
+
+# ===========================
+#   CÁMARA LOCAL
+# ===========================
+def main():
+
+    model = load_model()
+    if not model_is_trained(model):
+        print("⚠ Entrena antes con train_model().")
+        return
+
+    mapping = load_labels_txt()
+
+    cap = cv2.VideoCapture(0)
+    print("🎥 Cámara lista (ESC para salir).")
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = _face_cascade.detectMultiScale(gray, 1.2, 5)
+
+        for (x, y, w, h) in faces:
+            crop = frame[y:y+h, x:x+w]
+            label, conf = predict_face(model, crop)
+
+            name = mapping.get(str(label), "DESCONOCIDO")
+
+            cv2.putText(frame, f"{name} ({conf:.1f})", (x, y-10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,0), 2)
+            cv2.rectangle(frame, (x,y),(x+w,y+h),(0,255,0),2)
+
+        cv2.imshow("Reconocimiento", frame)
+        if cv2.waitKey(1) & 0xFF == 27:
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+# ===========================
+#   MICRO-SERVICIO (FastAPI)
+# ===========================
+def process_frame_with_logger(frame, log_event):
+    global _loaded_model, _loaded_mapping, _face_cascade
+
+    try:
+        # ----- cargar modelo -----
+        if _loaded_model is None:
+            if os.path.exists(MODEL_OUT):
+                _loaded_model = cv2.face.LBPHFaceRecognizer_create()
+                _loaded_model.read(MODEL_OUT)
+                log_event("Modelo LBPH cargado")
+            else:
+                log_event("⚠ No existe modelo entrenado")
+                return frame
+
+        # ----- cargar mapping (labels.txt primero) -----
+        if _loaded_mapping is None:
+            mapping_txt = load_labels_txt()
+            if mapping_txt:
+                _loaded_mapping = mapping_txt
+                log_event("Labels cargados desde labels.txt")
+            elif os.path.exists(MAPPING_FILE):
+                with open(MAPPING_FILE, "r") as f:
+                    _loaded_mapping = json.load(f)
+                log_event("Mapping cargado desde mapping.json")
+            else:
+                log_event("⚠ No existe labels.txt ni mapping.json")
+                return frame
+
+        # ----- detectar rostros -----
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = _face_cascade.detectMultiScale(gray, 1.3, 5)
+
+        for (x, y, w, h) in faces:
+            roi_gray = gray[y:y+h, x:x+w]
+            if roi_gray.size == 0:
+                continue
+
+            face_resized = cv2.resize(roi_gray, (FACE_SIZE, FACE_SIZE))
+
+            try:
+                label, confidence = _loaded_model.predict(face_resized)
+                name = _loaded_mapping.get(str(label), "Desconocido")
+
+                text = f"{name} ({confidence:.1f})"
+                color = (0,255,0)
+                log_event(f"Reconocido: {name} | conf={confidence:.2f}")
+
+            except Exception as e:
+                text = "No reconocido"
+                color = (0,0,255)
+                log_event(f"Error predict: {str(e)}", "warning")
+
+            cv2.rectangle(frame, (x,y),(x+w,y+h),color,2)
+            cv2.putText(frame, text, (x,y-10),
+                        cv2.FONT_HERSHEY_SIMPLEX,0.75,color,2)
+
         return frame
 
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    faces = face_cascade.detectMultiScale(gray, 1.1, 5)
-
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    result = face_mesh.process(rgb)
-    direction = "NoDetectado"
-
-    if result.multi_face_landmarks:
-        direction = get_face_direction(frame, result.multi_face_landmarks[0])
-
-    current_time = time.time()
-
-    for (x, y, w, h) in faces:
-        face = gray[y:y+h, x:x+w]
-        face_resized = cv2.resize(face, (FACE_SIZE, FACE_SIZE))
-
-        try:
-            label, confidence = face_recognizer.predict(face_resized)
-        except Exception as e:
-            cv2.putText(frame, "ERROR: Modelo no entrenado", (30, 50),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
-            print("❌ Error en predict:", e)
-            return frame
-
-        # ======================= RECONOCIDO =======================
-        if confidence < 60:
-            unknown_frames = 0
-
-            if label in labels:
-                label_name = labels[label]
-                residente_id_real = get_real_id(label_name)
-
-                if residente_id_real is not None:
-                    nombre = f"ID: {residente_id_real}"
-                else:
-                    nombre = str(label_name)
-            else:
-                residente_id_real = None
-                nombre = "Desconocido?"
-
-            if residente_id_real is not None:
-                if current_time - last_marked.get(residente_id_real, 0) > 60:
-                    registrar_acceso(residente_id_real, direction)
-                    last_marked[residente_id_real] = current_time
-                    log_event(f"Acceso registrado: {residente_id_real} - {direction}", "success")
-
-            cv2.putText(frame, nombre, (x, y - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
-
-        # ======================= DESCONOCIDO =======================
-        else:
-            unknown_frames += 1
-
-            if unknown_frames >= UNKNOWN_FRAMES_REQUIRED:
-                if current_time - last_unknown_time > UNKNOWN_DELAY:
-                    registrar_desconocido(direction)
-                    last_unknown_time = current_time
-                    log_event(f"Persona desconocida detectada - {direction}", "warning")
-
-                cv2.putText(frame, "Desconocido", (x, y - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
-            else:
-                cv2.putText(frame, "Analizando...", (x, y - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-
-        cv2.rectangle(frame, (x, y), (x+w, y+h), (255, 0, 0), 2)
-
-    return frame
+    except Exception as e:
+        log_event(f"Error en process_frame_with_logger: {str(e)}", "error")
+        return frame
 
 
-def process_frame(frame):
-    return process_frame_with_logger(frame, log_event=None)
+if __name__ == "__main__":
+    main()
